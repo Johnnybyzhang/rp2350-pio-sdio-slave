@@ -1,0 +1,166 @@
+; Native SD card. The reader owns CLK, including pauses. Host samples on
+; rising edges. Change outputs after a rising edge for the following edge.
+; The loader replaces the GPIO operand of each WAIT GPIO before execution.
+.define HOST_CLK 1
+
+.program cmd_rx
+.wrap_target
+    mov x, osr          ; CPU pulls 46 once, autopull disabled
+idle:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    jmp pin idle
+    in null, 17         ; implicit start, autopush after 15 then 32 bits
+bits:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    in pins, 1
+    jmp x-- bits
+    ; TX clears the flag after releasing CMD. CPU clears for silent commands.
+    irq wait 0
+.wrap
+
+.program cmd_tx
+.wrap_target
+    out y, 5
+    out x, 27
+    out pins, 1   ; preload start bit while CMD is still high impedance
+gap:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    jmp y-- gap
+    ; Give OE the same phase as each subsequent CMD bit.
+    wait 0 gpio HOST_CLK
+public start:
+    wait 1 gpio HOST_CLK
+    set pindirs, 1
+bits:
+    wait 0 gpio HOST_CLK
+public launch:
+    wait 1 gpio HOST_CLK
+    out pins, 1
+    jmp x-- bits
+    wait 0 gpio HOST_CLK
+public release:
+    wait 1 gpio HOST_CLK
+    set pindirs, 0
+    out null, 32  ; 48 and 136 bits both leave a partial word
+    irq clear 0
+.wrap
+
+; One copy on PIO1 SM0. With the SM idle, the CPU updates the symbol
+; OUT count and the SET and OUT pin counts for 1-bit or 4-bit data.
+.program data_tx
+.origin 0
+.wrap_target
+    out x, 32
+    ; Establish idle high on every selected lane before driving the
+    ; start symbol. Use the same OUT path for start, payload and CRC.
+    set pins, 15
+    set pindirs, 15
+    set y, 2
+lead:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    jmp y-- lead
+    wait 0 gpio HOST_CLK
+bits:
+public launch:
+    wait 1 gpio HOST_CLK
+public symbol:
+    out pins, 1
+    ; Begin looking for low immediately after OUT. Use the branch
+    ; as a guard cycle between observing low and accepting high.
+    wait 0 gpio HOST_CLK
+    jmp x-- bits
+    wait 1 gpio HOST_CLK
+    set pindirs, 0
+    out null, 32  ; 18 framing symbols leave a partial word
+    irq wait 1
+.wrap
+
+; Overlay data_tx at address zero on PIO1 SM0. Y retains the number
+; of payload and CRC symbols minus one across consecutive CMD25 blocks.
+.program data_write
+.origin 0
+    out y, 32
+.wrap_target
+    mov x, y
+idle:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    jmp pin idle
+bits:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+public sample:
+    in pins, 1
+    jmp x-- bits
+public partial:
+    push block           ; narrow CRC only, patched to NOP for four lanes
+    wait 0 gpio HOST_CLK
+    mov isr, ~null       ; all ones iff every active lane ends high
+    wait 1 gpio HOST_CLK
+public last:
+    in pins, 1
+    mov x, ~isr
+    push block           ; CPU also checks the end before committing
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    jmp !x valid
+    set x, 13            ; reverse 01101 into 101, end, busy
+    mov osr, ::x         ; override CPU token on malformed end
+valid:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    set pindirs, 1       ; drive start after two turnaround clocks
+    set x, 4
+token:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK
+    out pins, 1          ; 010/101, end, busy. Autopull after five bits.
+    jmp x-- token
+    irq wait 2           ; hold busy through the RAM commit
+    set pindirs, 0
+    wait 1 pin 0
+.wrap
+
+; DAT0-only overlay. CPU supplies the sniffer result during the 16 CRC
+; clocks, before turnaround. The second word holds an 18-bit comparison
+; key (invalid address, CRC16, end=1) and two complete six-bit tokens.
+.program sniff_write
+.origin 0
+.side_set 1 opt pindirs
+.wrap_target
+    out x, 32             ; fresh count per block, including CMD25
+idle:
+    wait 0 gpio HOST_CLK
+    wait 1 gpio HOST_CLK [1] ; direct CLK, DAT0 still synchronized
+    jmp pin idle
+    wait 0 gpio HOST_CLK
+bits:
+    wait 1 gpio HOST_CLK [1]
+    in pins, 1
+    wait 0 gpio HOST_CLK
+    jmp x-- bits
+    wait 1 gpio HOST_CLK [1]
+    in pins, 1            ; append end bit to CRC16
+    wait 0 gpio HOST_CLK
+    mov x, isr
+    push block            ; CPU checks the same trailer before commit
+    wait 1 gpio HOST_CLK  ; first undriven turnaround clock
+    out y, 18             ; invalid sector bit, CRC16, end=1
+    jmp x!=y ready
+    out null, 6           ; skip the rejection token on exact match
+ready:
+    wait 0 gpio HOST_CLK
+    set x, 5
+token:
+    wait 1 gpio HOST_CLK  ; first iteration waits for second turnaround rise
+    out pins, 1 side 1    ; start, status, end and busy on the same phase
+    wait 0 gpio HOST_CLK
+    jmp x-- token
+    out null, 32          ; discard unused control bits
+    irq wait 2            ; hold DAT0 low through commit
+    wait 1 pin 0 side 0   ; release and wait for idle before rearming
+.wrap

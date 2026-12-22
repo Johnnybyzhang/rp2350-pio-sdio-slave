@@ -1,0 +1,12 @@
+function(sd_example name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE sd_device pico_stdlib pico_multicore hardware_clocks)
+    target_compile_options(${name} PRIVATE -Wall -Wextra)
+    pico_set_binary_type(${name} copy_to_ram)
+    pico_add_extra_outputs(${name})
+endfunction()
+
+sd_example(hello hello/main.c hello/volume.c)
+if(NOT SD_EXPERIMENTAL_WIDE)
+    sd_example(sdio sdio/main.c)
+endif()
