@@ -42,7 +42,7 @@ static uint16_t dat_code[WRITE_WRAP + 1], write_code[WRITE_WRAP + 1];
 static uint16_t read_code[data_tx_wrap + 1];
 static unsigned flags;
 static card_t card;
-enum { INIT_KHZ = 250, TARGET_KHZ = 25000 };
+enum { INIT_KHZ = 250, READER_KHZ = 24946, TARGET_KHZ = 25000 };
 static unsigned rate_khz;
 static enum { CLEAN, BAD_SINGLE, BAD_MULTI } fault;
 
@@ -170,7 +170,18 @@ static void data_start(enum content part) {
     uint8_t bytes[SD_BLOCK];
     size_t n = sd_payload(part, card.width, bytes);
     if (part == SECTOR) hello_sector(card.sector, bytes);
+#if SD_ONE_BIT
+    // Model the DMA sniffer on whole words, then the CPU's final FIFO writes.
+    p.words[0] = sd_read_control(n);
+    memcpy(p.words + 1, bytes, n);
+    unsigned words = sd_read_tail((uint8_t *)(p.words + 1), n, sd_crc16(bytes, n & ~3u));
+    p.count = 1 + words;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (unsigned i = 1; i < p.count; ++i) p.words[i] = __builtin_bswap32(p.words[i]);
+#endif
+#else
     sd_pack(&p, bytes, n, card.width);
+#endif
     // Inject a CRC error on a single read or the second block of a stream.
     if ((fault == BAD_SINGLE && part == SECTOR && !card.multi) ||
         (fault == BAD_MULTI && card.multi && card.sector == 1))
@@ -210,6 +221,10 @@ void exchange(const uint8_t cmd[6], uint8_t *samples, unsigned count) {
         uint64_t bus = ((uint64_t)cmd_pin << layout.cmd) | ((uint64_t)clk << layout.clk) |
                        ((uint64_t)lanes << layout.dat0);
         uint64_t pins = hist[0];
+        if (SD_DIRECT_CLK) {
+            uint64_t clock_mask = UINT64_C(1) << layout.clk;
+            pins = (pins & ~clock_mask) | (bus & clock_mask);
+        }
         hist[0] = hist[1];
         hist[1] = bus;
         if (toggle(&phase, rate_khz)) {
@@ -260,7 +275,7 @@ void exchange(const uint8_t cmd[6], uint8_t *samples, unsigned count) {
 }
 
 // Restore the write overlay, then exercise consecutive blocks and malformed ends.
-static void write_test(unsigned width) {
+static void write_test(unsigned width, unsigned khz) {
     memcpy(dat_code, write_code, sizeof read_code);
     assert(!memcmp(dat_code, write_code, sizeof dat_code));
 #if SD_EXPERIMENTAL_WIDE
@@ -324,7 +339,7 @@ static void write_test(unsigned width) {
                 lanes = (packet.words[1 + pos / 32] >> (32 - width - pos % 32)) & mask;
             }
             uint64_t pins = ((uint64_t)lanes << layout.dat0) | ((uint64_t)clk << layout.clk);
-            if (tick >= 20 && toggle(&phase, TARGET_KHZ)) {
+            if (tick >= 20 && toggle(&phase, khz)) {
                 clk = !clk;
                 if (!clk)
                     symbol++;
@@ -369,15 +384,83 @@ static void write_test(unsigned width) {
             assert(received[words - 1] == ~bad_lane && dat.y == count);
         assert(dat.oe && !dat.out);
         flags = 0;
-        if (SD_ONE_BIT) {
+        if (SD_ONE_BIT && !block) {
             dat.tx = &count;
             dat.len = 1;
         } else
             dat.tx = NULL;
-        for (unsigned i = 0; i < 16; i++) step(&dat, idle);
+        unsigned driven_high = 0;
+        for (unsigned i = 0; i < 16; i++) {
+            step(&dat, idle);
+            if (dat.oe && dat.out) ++driven_high;
+        }
+        assert(driven_high == (SD_ONE_BIT ? 2u : 0u));
+        if (SD_ONE_BIT && block) {
+            // On rejection the CPU withholds the next count. The USB
+            // reader can clock one more full block before it sends CMD12.
+            // The idle writer must neither capture it nor drive a token.
+            assert(dat.pc == WRITE_TARGET && !dat.oe && !dat.irq_wait);
+            if (block == 1) {
+                sd_pack(&packet, payload, SD_BLOCK, 1);
+                clk = false;
+                for (unsigned bit = 0; bit <= end + 8;) {
+                    unsigned level = bit > end ? 1 : (packet.words[1 + bit / 32] >> (31 - bit % 32)) & 1;
+                    step(&dat, (clk ? clock_mask : 0) | ((uint64_t)level << layout.dat0));
+                    assert(!dat.oe && !flags && dat.received == words && dat.pc == WRITE_TARGET);
+                    if (toggle(&phase, khz)) {
+                        clk = !clk;
+                        if (!clk) bit++;
+                    }
+                }
+            }
+            dat.tx = &count;
+            dat.len = 1;
+            step(&dat, idle);
+        }
         assert(!dat.oe && !dat.irq_wait && dat.x == count);
     }
 }
+
+#if SD_ONE_BIT
+// End a block and issue CMD12 after the short gap seen on the reader.
+// The main loop must see the first FIFO word before it fetches another
+// sector. The second word arrives only after the full stop command.
+static void stop_window(void) {
+    const unsigned period = CARD_MHZ / 25;
+    const uint8_t stop[6] = {0x4c, 0, 0, 0, 0, 0x61};
+    const uint64_t clock = UINT64_C(1) << layout.clk;
+    const uint64_t idle = UINT64_C(1) << layout.cmd;
+    sm_t saved = rx;
+    for (unsigned gap = 1; gap <= 6; ++gap) {
+        for (unsigned skew = 0; skew < period; ++skew) {
+            uint32_t words[2] = {0};
+            rx = saved;
+            rx.rx = words;
+            flags = 0;
+            uint64_t hist[2] = {idle, idle};
+            for (unsigned tick = 0; tick < 68 * period; tick++) {
+                unsigned pos = tick / period;
+                unsigned bit = pos - (8 + gap);
+                bool high = bit >= 48 || ((stop[bit / 8] >> (7 - bit % 8)) & 1);
+                uint64_t bus = (high ? idle : 0) | (tick % period >= period / 2 ? clock : 0);
+                uint64_t input = hist[0];
+                if (SD_DIRECT_CLK) input = (input & ~clock) | (bus & clock);
+                step(&rx, input);
+                hist[0] = hist[1];
+                hist[1] = bus;
+                if (tick == 8 * period + SD_NEXT_READ_CYCLES + skew) {
+                    assert(rx.received == 1 && rx.pc >= cmd_rx_offset_frame);
+                    assert(!(flags & 1));
+                }
+            }
+            assert(rx.received == 2 && (flags & 1));
+            assert(words[0] == 0x4c00 && words[1] == 0x61);
+        }
+    }
+    rx = saved;
+    flags = 0;
+}
+#endif
 
 static int test_layout(sd_device_pins map, bool all_rates) {
     layout = map;
@@ -394,7 +477,14 @@ static int test_layout(sd_device_pins map, bool all_rates) {
     uint16_t rx_code[cmd_rx_wrap + 1], cmd_code[cmd_tx_wrap + 1];
     sd_patch_clock(rx_code, cmd_rx_program_instructions, cmd_rx_wrap + 1, map.clk - cmd_base);
     sd_patch_clock(cmd_code, cmd_tx_program_instructions, cmd_tx_wrap + 1, map.clk - cmd_base);
+    if (SD_DIRECT_CLK) {
+        rx_code[cmd_rx_offset_detect] |= 1u << 8;
+        rx_code[cmd_rx_offset_sample] |= 1u << 8;
+    }
     rx = (sm_t){.code = rx_code, .wrap = cmd_rx_wrap, .width = 1, .osr = 46};
+#if SD_ONE_BIT
+    stop_window();
+#endif
     cmd_code[cmd_tx_offset_start] |= CMD_DELAY << 8;
     cmd_code[cmd_tx_offset_launch] |= CMD_DELAY << 8;
     cmd_code[cmd_tx_offset_release] |= CMD_DELAY << 8;
@@ -403,17 +493,22 @@ static int test_layout(sd_device_pins map, bool all_rates) {
     sd_patch_clock(read_code, data_tx_program_instructions, data_tx_wrap + 1, map.clk - dat_base);
     memcpy(dat_code, write_code, sizeof dat_code);
     for (unsigned width = 1; width <= max_width; width *= 4) {
+        if (SD_ONE_BIT) {
+            memcpy(dat_code, read_code, sizeof read_code);
+            write_test(width, READER_KHZ);
+        }
         memcpy(dat_code, read_code, sizeof read_code);
-        write_test(width);
+        write_test(width, TARGET_KHZ);
     }
     puts("PASS PIO1 read/write overlay, CRC tokens, malformed ends, busy and rearm");
     memcpy(dat_code, read_code, sizeof read_code);
     dat_code[data_tx_offset_launch] |= DAT_DELAY << 8;
+    if (SD_ONE_BIT) dat_code[data_tx_offset_count] = 0x603f; // OUT X, 31
     assert(dat_code[data_tx_offset_symbol] == 0x6001);
     dat.width = 1;
     reset_dat();
     result_t r;
-    const unsigned rates[] = {INIT_KHZ, 500, 1250, 2500, 3125, 6250, 12500, TARGET_KHZ};
+    const unsigned rates[] = {INIT_KHZ, 500, 1250, 2500, 3125, 6250, 12500, READER_KHZ, TARGET_KHZ};
     const unsigned rate_count = sizeof rates / sizeof rates[0];
     unsigned first = all_rates ? 0 : rate_count - 1;
     for (unsigned j = first; j < rate_count; j++) {
@@ -456,6 +551,14 @@ static int test_layout(sd_device_pins map, bool all_rates) {
 
 int main(void) {
     sd_device_pins defaults = {0};
+#if SD_EXPERIMENTAL_WIDE
+    assert(!sd_resolve_pins(&defaults, true, 30));
+    assert(sd_resolve_pins(&defaults, false, 30));
+    assert(defaults.clk == 1 && defaults.cmd == 0 && defaults.dat0 == 2 &&
+           defaults.dat1 == 3 && defaults.dat3 == 5);
+    assert(!sd_resolve_pins(&(sd_device_pins){1, 4, 2, 3, 5}, false, 30));
+    assert(!sd_resolve_pins(&(sd_device_pins){1, 0, 27, 3, 5}, false, 30));
+#else
     assert(sd_resolve_pins(&defaults, true, 30));
     assert(defaults.clk == 1 && defaults.cmd == 4 && defaults.dat0 == 2 &&
            defaults.dat1 == 3 && defaults.dat3 == 5);
@@ -468,18 +571,27 @@ int main(void) {
     assert(!sd_resolve_pins(&(sd_device_pins){1, 4, 30, 3, 5}, true, 30));
     assert(!sd_resolve_pins(&(sd_device_pins){1, 4, 2, -2, 5}, true, 30));
     assert(!sd_resolve_pins(&(sd_device_pins){1, 4, 2, 3, 48}, true, 48));
+#endif
     assert(sd_pio_base(15, 32, 32, 0) < 0 && sd_pio_base(32, 15, 15, 16) < 0);
     assert(sd_pio_base(16, 31, 31, 16) == 16 && sd_pio_base(16, 31, 31, 0) == 0);
     if (test_layout(defaults, true)) return 1;
 
     sd_device_pins maps[] = {
+#if SD_EXPERIMENTAL_WIDE
+        {0, 27, 23, 24, 26},
+        {20, 4, 44, 45, 47},
+        {16, 47, 0, 1, 3},
+        {47, 32, 28, 29, 31},
+#else
+        {1, 0, 2, 3, 5},
         {0, 27, 29, SD_PIN_UNUSED, SD_PIN_UNUSED},
         {20, 4, 47, 32, 0},
         {16, 47, 0, 1, 2},
         {47, 32, 31, 0, 1},
+#endif
     };
     for (unsigned i = 0; i < sizeof maps / sizeof maps[0]; ++i) {
-        assert(sd_resolve_pins(&maps[i], true, i ? 48 : 30));
+        assert(sd_resolve_pins(&maps[i], SD_ONE_BIT, i ? 48 : 30));
         if (test_layout(maps[i], false)) return 1;
     }
     return 0;

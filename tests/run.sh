@@ -10,6 +10,12 @@ fi
 out="$build/tests"
 mkdir -p "$out"
 set -- -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc -Iinclude -Iexamples/hello "-I$build"
+if grep -qs "^SD_EXPERIMENTAL_WIDE:BOOL=ON$" "$build/CMakeCache.txt"; then
+    set -- "$@" -DSD_EXPERIMENTAL_WIDE=1
+fi
+if grep -qs "^SD_DIRECT_CLK:BOOL=ON$" "$build/CMakeCache.txt"; then
+    set -- "$@" -DSD_DIRECT_CLK=1
+fi
 if [ "${SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi

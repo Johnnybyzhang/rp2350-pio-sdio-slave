@@ -19,6 +19,10 @@ if(NOT PICO_RP2350)
 endif()
 
 option(SD_EXPERIMENTAL_WIDE "Enable 180 MHz four-bit SD memory support" OFF)
+option(SD_DIRECT_CLK "Use direct CLK for one-bit transfers and launch CMD replies earlier" OFF)
+if(SD_DIRECT_CLK AND SD_EXPERIMENTAL_WIDE)
+    message(FATAL_ERROR "SD_DIRECT_CLK requires the one-bit 150 MHz build")
+endif()
 
 add_library(sd_device STATIC src/card.c src/sd.c src/sdio.c)
 target_compile_features(sd_device PRIVATE c_std_11)
@@ -28,6 +32,9 @@ target_link_libraries(sd_device PRIVATE pico_stdlib hardware_dma hardware_pio ha
 pico_generate_pio_header(sd_device ${CMAKE_CURRENT_SOURCE_DIR}/src/card.pio)
 if(SD_EXPERIMENTAL_WIDE)
     target_compile_definitions(sd_device PUBLIC SD_EXPERIMENTAL_WIDE=1)
+endif()
+if(SD_DIRECT_CLK)
+    target_compile_definitions(sd_device PRIVATE SD_DIRECT_CLK=1)
 endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

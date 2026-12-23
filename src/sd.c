@@ -9,6 +9,8 @@
 // The command path has only 64 host clocks to start most responses.
 // Keep CRC7 table driven and build the long registers at startup.
 static uint8_t crc_table[256], cid[16], csd[16];
+enum { TRAN_READY = (TRAN << 9) | (1u << 8) };
+static uint8_t ready_crc[26]; // ordinary R1 replies through CMD25
 
 uint8_t sd_crc7(const uint8_t *src, size_t len) {
     uint8_t reg = 0;
@@ -69,6 +71,12 @@ void sd_prepare(void) {
         uint8_t b = i;
         sd_crc1_table[i] = sd_crc16(&b, 1);
     }
+    // A reader can abandon a write before it sends any data if R1 is late.
+    // Move the common response CRC calculation out of that turnaround.
+    for (unsigned n = 0; n < sizeof ready_crc; ++n) {
+        const uint8_t header[] = {n, 0, 0, TRAN_READY >> 8, 0};
+        ready_crc[n] = sd_crc7(header, sizeof header);
+    }
     const uint8_t id[15] = {0xfe, 'R', 'P', 'S', 'D', 'M', 'E', 'M', 0x10, 0, 0, 0, 0, 0x01, 0xa1};
     memcpy(cid, id, 15);
     field(cid, 55, 24, sd_config.serial);
@@ -89,6 +97,7 @@ void sd_prepare(void) {
         field(csd, 49, 47, multiplier);
     }
     field(csd, 13, 13, !sd_config.write);
+    field(csd, 12, 12, sd_config.temporary_write_protect);
     field(csd, 46, 46, 1);
     field(csd, 45, 39, 0x7f);
     field(csd, 28, 26, 2);
@@ -108,7 +117,16 @@ void sd_short_reply(reply_t *r, uint8_t idx, uint32_t arg) {
     r->bytes[2] = arg >> 16;
     r->bytes[3] = arg >> 8;
     r->bytes[4] = arg;
-    r->bytes[5] = idx == 63 ? 0xff : sd_crc7(r->bytes, 5);
+    if (arg == TRAN_READY && idx < sizeof ready_crc)
+        r->bytes[5] = ready_crc[idx];
+    else
+        r->bytes[5] = idx == 63 ? 0xff : sd_crc7(r->bytes, 5);
+}
+
+static inline uint32_t address_error(uint32_t arg, uint32_t lba) {
+    if (lba >= sd_config.sectors) return 1u << 31;
+    if (!HIGH_CAPACITY && arg % SD_BLOCK) return 1u << 30;
+    return 0;
 }
 
 static void long_reply(reply_t *r, const uint8_t reg[16]) {
@@ -130,6 +148,42 @@ void sd_command(card_t *c, const uint8_t cmd[6], reply_t *r) {
     const uint32_t illegal = 1u << 22;
     const uint32_t rca = SD_RCA << 16;
     if (c->state == INACTIVE) return;
+    // Hosts poll status around every transfer. Keep these turnarounds
+    // short even while the other core is busy. ACMD13 has a data phase
+    // and must leave the pending CMD13 error bits alone.
+    if (!app && n == 13 && c->state >= STBY && arg == rca) {
+        sd_short_reply(r, n, status | c->errors);
+        c->errors = 0;
+        return;
+    }
+    if (!app && n == 12 && (c->state == DATA || c->state == RCV || c->state == TRAN)) {
+        c->multi = c->io_transfer = false;
+        c->state = TRAN;
+        r->stop = true;
+        sd_short_reply(r, n, status);
+        return;
+    }
+    // Resolve the four memory transfers before the identification, I/O
+    // and application command dispatch. A pending CMD55 still wins.
+    if (c->state == TRAN && !app && (n == 17 || n == 18 || n == 24 || n == 25)) {
+        bool write = n >= 24;
+        uint32_t lba = HIGH_CAPACITY ? arg : arg >> 9;
+        uint32_t error = sd_config.sectors ? address_error(arg, lba) : illegal;
+        if (!error && write && !sd_config.write) error = 1u << 26;
+        if (!error) {
+            c->sector = lba;
+            c->length = SD_BLOCK;
+            c->io_transfer = false;
+            c->multi = n == 18 || n == 25;
+            c->state = write ? RCV : DATA;
+            if (write)
+                c->written = 0;
+            else
+                r->data = SECTOR;
+        }
+        sd_short_reply(r, n, TRAN_READY | error);
+        return;
+    }
     if (!n) {
         sd_reset(c);
         r->stop = true;
@@ -201,22 +255,11 @@ void sd_command(card_t *c, const uint8_t cmd[6], reply_t *r) {
         }
         c->multi = c->io_transfer = false;
         r->stop = true;
-    } else if (n == 13 && c->state >= STBY && arg == rca) {
-        sd_short_reply(r, n, status | c->errors);
-        c->errors = 0;
-    } else if (n == 12 && (c->state == DATA || c->state == RCV || c->state == TRAN)) {
-        c->multi = c->io_transfer = false;
-        c->state = TRAN;
-        r->stop = true;
-        sd_short_reply(r, n, status);
     } else if (c->state == TRAN) {
         if (!sd_config.sectors) {
             sd_short_reply(r, n, status | illegal);
             return;
         }
-        uint32_t lba = HIGH_CAPACITY ? arg : arg >> 9;
-        if (n == 32) c->have_start = c->have_end = false;
-        if (n == 33) c->have_end = false;
         switch (n) {
         case 6: {
             // Mode 0 (check) and Mode 1 (switch) have the same result
@@ -242,42 +285,26 @@ void sd_command(card_t *c, const uint8_t cmd[6], reply_t *r) {
             c->have_start = c->have_end = false;
             break;
         case 32:
-        case 33:
-        case 17:
-        case 18:
-        case 24:
-        case 25:
-            if (lba >= sd_config.sectors)
-                status |= 1u << 31;
-            else if (!HIGH_CAPACITY && arg % SD_BLOCK)
-                status |= 1u << 30;
-            else if (n == 32 || n == 33) {
-                if (!sd_config.erase)
-                    status |= illegal;
-                else if (n == 32) {
-                    c->erase_first = lba;
-                    c->have_start = true;
-                    c->have_end = false;
-                } else if (!c->have_start || lba < c->erase_first)
-                    status |= 1u << 28;
-                else {
-                    c->erase_last = lba;
-                    c->have_end = true;
-                }
-            } else if (n >= 24 && !sd_config.write)
-                status |= 1u << 26;
+        case 33: {
+            uint32_t lba = HIGH_CAPACITY ? arg : arg >> 9;
+            if (n == 32) c->have_start = false;
+            c->have_end = false;
+            uint32_t error = address_error(arg, lba);
+            if (error)
+                status |= error;
+            else if (!sd_config.erase)
+                status |= illegal;
+            else if (n == 32) {
+                c->erase_first = lba;
+                c->have_start = true;
+            } else if (!c->have_start || lba < c->erase_first)
+                status |= 1u << 28;
             else {
-                c->sector = lba;
-                c->length = SD_BLOCK;
-                c->io_transfer = false;
-                c->multi = n == 18 || n == 25;
-                c->state = n >= 24 ? RCV : DATA;
-                if (c->state == DATA)
-                    r->data = SECTOR;
-                else
-                    c->written = 0;
+                c->erase_last = lba;
+                c->have_end = true;
             }
             break;
+        }
         default: status |= illegal; break;
         }
         sd_short_reply(r, n, status);
@@ -309,6 +336,16 @@ size_t sd_payload(enum content kind, unsigned width, uint8_t *b) {
 static void put_symbol(packet_t *pkt, unsigned pos, unsigned width, unsigned bits) {
     unsigned shift = 32 - width - pos % 32;
     pkt->words[1 + pos / 32] |= (bits & ((1u << width) - 1)) << shift;
+}
+
+unsigned sd_read_tail(uint8_t *bytes, unsigned len, uint16_t crc) {
+    // The sniffer sees complete words only. CMD53 may end with 1..3 bytes.
+    for (unsigned i = len & ~3u; i < len; ++i)
+        crc = (crc << 8) ^ sd_crc1_table[(crc >> 8) ^ bytes[i]];
+    bytes[len] = crc >> 8;
+    bytes[len + 1] = crc;
+    bytes[len + 2] = 0x80;
+    return (len + 6u) / 4;
 }
 
 void sd_pack(packet_t *pkt, const uint8_t *data, size_t len, unsigned width) {

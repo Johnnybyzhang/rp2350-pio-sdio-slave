@@ -8,6 +8,9 @@
 #define SD_EXPERIMENTAL_WIDE 0
 #endif
 #define SD_ONE_BIT (!SD_EXPERIMENTAL_WIDE)
+#ifndef SD_DIRECT_CLK
+#define SD_DIRECT_CLK 0
+#endif
 
 // Native SD device. All byte strings are in wire order.
 enum {
@@ -15,6 +18,7 @@ enum {
     CARD_MHZ = SD_ONE_BIT ? 150 : 180,
     CMD_DELAY = SD_ONE_BIT ? 0 : 1,
     DAT_DELAY = SD_ONE_BIT ? 0 : 1,
+    SD_NEXT_READ_CYCLES = 24 * CARD_MHZ / 25,
     SD_RCA = 1,
     SD_BLOCK = 512,
     SD_PACKET_WORDS = 1 + (512 * 8 + 18 * 4 + 31) / 32,
@@ -70,6 +74,12 @@ void sd_command(card_t *card, const uint8_t cmd[6], reply_t *reply);
 void sd_short_reply(reply_t *r, uint8_t idx, uint32_t arg);
 size_t sd_payload(enum content kind, unsigned width, uint8_t *dest);
 void sd_pack(packet_t *pkt, const uint8_t *data, size_t len, unsigned width);
+
+// One-bit TX consumes a 31-bit loop count, then the low zero as the
+// start bit. The payload can go straight from memory into a BSWAP DMA.
+static inline uint32_t sd_read_control(unsigned len) { return (len * 8u + 17u) << 1; }
+// Append residual byte CRC, CRC16 and end. Buffer has one spare word.
+unsigned sd_read_tail(uint8_t *bytes, unsigned len, uint16_t crc);
 
 void sd_io_reset(void);
 bool sd_io_interrupt(void);

@@ -113,6 +113,103 @@ static void test_state(void) {
     assert(card.state == IDLE && card.width == 1);
 }
 
+static void test_sdsc_write_protect(void) {
+    for (unsigned ro = 0; ro <= 1; ro++) {
+        sd_device_config cfg = {.read = read_block,
+                                .write = write_block,
+                                .sectors = 512,
+                                .temporary_write_protect = ro};
+        assert(sd_configure(&cfg));
+        sd_reset(&card);
+        command(55, 0, 6);
+        assert(command(41, 0xff8000, 6) == 0x80ff8000);
+        command(2, 0, 17);
+        command(3, 0, 6);
+        command(9, SD_RCA << 16, 17);
+        const uint8_t *csd = reply.bytes + 1;
+        assert((((csd[6] & 3) << 10) | csd[7] << 2 | csd[8] >> 6) == 127);
+        assert(!(csd[9] & 3) && !(csd[10] & 128));
+        assert((csd[14] & 0x30) == ro * 16);
+        command(7, SD_RCA << 16, 6);
+        assert(!(command(24, 0x3fe00, 6) & (1u << 26)));
+        assert(card.state == RCV && card.sector == 511);
+        command(12, 0, 6);
+        assert(command(24, 0x40000, 6) & (1u << 31));
+    }
+    puts("PASS 512-sector SDSC, advisory write protection and last block");
+}
+
+static void test_block_dispatch(void) {
+    for (unsigned n = 0; n < 64; ++n) {
+        for (unsigned err = 0; err <= 1; ++err) {
+            sd_short_reply(&reply, n, 0x900u | (err << 26));
+            assert(reply.len == 6 && reply.bytes[0] == n);
+            assert(reply.bytes[5] == (n == 63 ? 255 : sd_crc7(reply.bytes, 5)));
+        }
+    }
+    const unsigned ops[] = {17, 18, 24, 25};
+    for (unsigned hc = 0; hc < 2; ++hc) {
+        unsigned sectors = hc ? 8388608 : 512, step = hc ? 1 : SD_BLOCK;
+        sd_device_config cfg = {.read = read_block, .write = write_block, .sectors = sectors};
+        assert(sd_configure(&cfg));
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned n = ops[i];
+            sd_reset(&card);
+            command(n, 0, 0); // not selected
+            assert(card.state == IDLE);
+            card.state = TRAN;
+            command(55, SD_RCA << 16, 6);
+            assert(command(n, 0, 6) == (0x920u | (1u << 22)));
+            assert(!card.app && card.state == TRAN && reply.data == NONE);
+            uint8_t bad[] = {0x40 | n, 0, 0, 0, 0, 0};
+            bad[5] = sd_crc7(bad, 5) ^ 2;
+            sd_command(&card, bad, &reply);
+            assert(!reply.len && card.state == TRAN && reply.data == NONE);
+            assert(command(n, step * sectors, 6) == (0x900u | (1u << 31)));
+            if (!hc) assert(command(n, 511, 6) == (0x900u | (1u << 30)));
+            assert(card.state == TRAN && !card.multi && reply.data == NONE);
+            assert(command(n, step * (sectors - 1), 6) == 0x900u);
+            assert(card.state == (n >= 24 ? RCV : DATA));
+            assert(reply.data == (n >= 24 ? NONE : SECTOR));
+            assert(!card.io_transfer && card.multi == (n == 18 || n == 25));
+            assert(card.length == SD_BLOCK && card.sector == sectors - 1);
+            command(12, 0, 6);
+            assert(reply.stop && card.state == TRAN && !card.multi);
+        }
+    }
+    puts("PASS R1 trailers, memory command selection, app prefix, bad CRC and addressing");
+}
+
+static void test_status_and_stop(void) {
+    const uint32_t rca = SD_RCA << 16, error = 1u << 19, illegal = 1u << 22;
+    sd_reset(&card);
+    card.state = TRAN;
+    card.errors = error;
+    uint8_t bad[] = {0x4d, 0, SD_RCA, 0, 0, 0};
+    bad[5] = sd_crc7(bad, 5) ^ 2;
+    sd_command(&card, bad, &reply);
+    assert(!reply.len && card.errors == error);
+    assert(command(13, 0, 6) == (0x900u | illegal));
+    command(55, rca, 6);
+    assert(command(13, rca, 6) == 0x920u && reply.data == STATUS);
+    assert(card.errors == error && !card.app);
+    assert(command(13, rca, 6) == (0x900u | error) && reply.data == NONE);
+    assert(command(13, rca, 6) == 0x900u && card.errors == 0);
+    command(55, rca, 6);
+    assert(command(12, 0, 6) == (0x920u | illegal) && !reply.stop);
+    for (unsigned state = TRAN; state <= RCV; ++state) {
+        card.state = state;
+        card.io_transfer = card.multi = true;
+        assert(command(12, 0, 6) == ((state << 9) | 0x100u));
+        assert(reply.stop && card.state == TRAN && !card.multi && !card.io_transfer);
+    }
+    card.state = INACTIVE;
+    command(13, rca, 0);
+    command(12, 0, 0);
+    assert(!reply.stop && card.state == INACTIVE);
+    puts("PASS CMD13 errors, ACMD13 data, CMD12 status and inactive card");
+}
+
 static void test_profiles(void) {
     sd_device_config cfg = {.read = read_block};
     assert(!sd_configure(NULL) && !sd_configure(&cfg));
@@ -215,6 +312,17 @@ static void test_packets(void) {
         packet_t pkt;
         sd_pack(&pkt, payload, n, 1);
         uint16_t crc = sd_crc16(payload, n);
+        // Check the DMA/CPU split independently of the software packer.
+        uint8_t wire[516];
+        memset(wire, 0xa5, sizeof wire);
+        memcpy(wire, payload, n);
+        unsigned full = n / 4;
+        unsigned count = sd_read_tail(wire, n, sd_crc16(payload, full * 4));
+        assert(sd_read_control(n) == pkt.words[0] * 2);
+        assert(count == (n * 8 + 17 + 31) / 32 && count >= full + 1 && count <= full + 2);
+        assert(!memcmp(wire, payload, n));
+        assert(wire[n] == crc >> 8 && wire[n + 1] == (uint8_t)crc && wire[n + 2] == 0x80);
+        assert(wire[n + 3] == 0xa5);
         assert(pkt.words[0] == 8 * n + 17 && pkt.count == 1 + (8 * n + 49) / 32);
         for (unsigned pos = 0; pos <= pkt.words[0]; pos++) {
             unsigned bit = (pkt.words[1 + pos / 32] >> (31 - pos % 32)) & 1;
@@ -244,6 +352,9 @@ int main(int argc, char **argv) {
     assert(sd_crc16(b, 512) == 0x7fa1);
     test_state();
     test_profiles();
+    test_sdsc_write_protect();
+    test_block_dispatch();
+    test_status_and_stop();
     if (SD_ONE_BIT) test_combo();
     test_packets();
 #if SD_EXPERIMENTAL_WIDE

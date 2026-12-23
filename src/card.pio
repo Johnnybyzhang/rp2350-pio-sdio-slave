@@ -8,11 +8,14 @@
     mov x, osr          ; CPU pulls 46 once, autopull disabled
 idle:
     wait 0 gpio HOST_CLK
+public detect:
     wait 1 gpio HOST_CLK
     jmp pin idle
+public frame:
     in null, 17         ; implicit start, autopush after 15 then 32 bits
 bits:
     wait 0 gpio HOST_CLK
+public sample:
     wait 1 gpio HOST_CLK
     in pins, 1
     jmp x-- bits
@@ -53,7 +56,8 @@ public release:
 .program data_tx
 .origin 0
 .wrap_target
-    out x, 32
+public count:
+    out x, 32    ; 31 on sniffer reads, leaving the start bit in OSR
     ; Establish idle high on every selected lane before driving the
     ; start symbol. Use the same OUT path for start, payload and CRC.
     set pins, 15
@@ -162,5 +166,6 @@ token:
     jmp x-- token
     out null, 32          ; discard unused control bits
     irq wait 2            ; hold DAT0 low through commit
+    set pins, 1 [1]       ; end busy high for two system ticks even with CLK paused
     wait 1 pin 0 side 0   ; release and wait for idle before rearming
 .wrap

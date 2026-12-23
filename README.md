@@ -70,6 +70,10 @@ Reserve PIO0 SM0–1 and IRQ flag 0 for commands, PIO1 SM0 and IRQ flags 1–2 f
 
 Four-bit memory support is **experimental and untested**. Enable it with `-DSD_EXPERIMENTAL_WIDE=ON`. DAT0–3 must be consecutive in a single PIO range with CLK. Only `.dat0` sets their placement. This mode runs at 180 MHz and uses software CRC. SDIO and combo mode require the default build.
 
+![RP2350 SD bus eye diagrams for DAT0 and CMD at the reader socket](docs/sd-bus-eyes.png)
+
+*Hardware tested with a GL3224 USB card reader.*
+
 ## Tests
 
 After building, run `./tests/run.sh` with a native C compiler to check the one-bit protocol, CRCs and assembled PIO instructions with default and remapped GPIOs. Use `SANITIZE=1 ./tests/run.sh` for address and undefined behavior checks.

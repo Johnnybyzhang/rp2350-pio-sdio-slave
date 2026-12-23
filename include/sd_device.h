@@ -49,11 +49,25 @@ typedef struct {
 
     // All zero selects SD_DEVICE_DEFAULT_PINS. In a custom map, 0 means GP0.
     sd_device_pins pins;
+
+    // Advisory CSD TMP_WRITE_PROTECT. Write callbacks remain enabled.
+    bool temporary_write_protect;
+    // Called on the bus core after the memory block's end bit has been sent.
+    void (*read_complete)(void *context, uint32_t lba);
+    // Use 2 mA instead of 4 mA on one-bit DAT0. Wide mode always uses 2 mA.
+    bool dat0_drive_2ma;
 } sd_device_config;
 
 typedef struct {
     uint32_t commands, last_cmd, bad_crc, sent, stops, heartbeat;
     uint32_t writes, rejected, sniffed, crc16, errors;
+    // Last command CRC failure, in wire order. The trailer and expected
+    // byte both include the end bit. Only meaningful when bad_crc != 0.
+    uint32_t bad_cmd_arg;
+    uint8_t bad_cmd_header, bad_cmd_trailer, expected_trailer, preceding_cmd;
+    // Valid CMD0 frames. Watch the delta after enumeration to spot a
+    // reader restarting the bus while the application still sees good I/O.
+    uint32_t resets;
 } sd_device_stats;
 
 // One instance per chip. Returns false for invalid settings or a clock mismatch.
